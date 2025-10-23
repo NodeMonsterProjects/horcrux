@@ -672,6 +672,24 @@ func (pv *ThresholdValidator) Sign(
 		Timestamp: stamp.UnixNano(),
 	}
 
+	// Get chain state for consensus lock validation
+	css := pv.mustLoadChainState(chainID)
+
+	// Check for consensus lock violations before proceeding
+	// Use sophisticated consensus state validation
+	if err := css.lastSignState.ValidateConsensusLockWithConsensusState(block.HRSKey(), signBytes); err != nil {
+		// Log the specific consensus lock violation with detailed context
+		log.Error("Consensus lock violation detected in threshold validator",
+			"chain_id", chainID,
+			"height", height,
+			"round", round,
+			"step", step,
+			"error", err,
+		)
+		// Return the specific consensus lock violation error with full details
+		return nil, nil, stamp, err
+	}
+
 	// Keep track of the last block that we began the signing process for. Only allow one attempt per block
 	existingSignature, existingVoteExtSig, existingTimestamp, err := pv.SaveLastSignedStateInitiated(chainID, &block)
 	if err != nil {
@@ -945,6 +963,7 @@ func (pv *ThresholdValidator) Sign(
 		}
 	}
 
+	// Create the new sign state with consensus lock
 	newLss := ChainSignStateConsensus{
 		ChainID: chainID,
 		SignStateConsensus: SignStateConsensus{
@@ -954,10 +973,13 @@ func (pv *ThresholdValidator) Sign(
 			Signature:              signature,
 			SignBytes:              signBytes,
 			VoteExtensionSignature: voteExtSig,
+			ConsensusLock:          css.lastSignState.ConsensusLock, // Preserve existing lock
 		},
 	}
 
-	css := pv.mustLoadChainState(chainID)
+	// Handle consensus lock updates according to Tendermint rules
+	newLss.SignStateConsensus.ConsensusLock = nextConsensusLock(
+		css.lastSignState.ConsensusLock, block.HRSKey(), signBytes)
 
 	// Err will be present if newLss is not above high watermark
 	css.lastSignStateMutex.Lock()

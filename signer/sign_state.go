@@ -98,6 +98,47 @@ func StepToType(step int8) cometproto.SignedMsgType {
 	}
 }
 
+// ConsensusLock represents a Tendermint consensus lock on a specific value
+type ConsensusLock struct {
+	Height int64  `json:"height"`
+	Round  int64  `json:"round"`           // The round where we locked on this value (lockedRound)
+	Value  []byte `json:"value,omitempty"` // The value we're locked on (lockedValue)
+}
+
+// MarshalJSON implements custom JSON marshaling for ConsensusLock
+func (cl ConsensusLock) MarshalJSON() ([]byte, error) {
+	if !cl.IsLocked() {
+		return []byte("null"), nil
+	}
+
+	// Use type alias to avoid infinite recursion
+	type Alias ConsensusLock
+	return cometjson.Marshal(Alias(cl))
+}
+
+// UnmarshalJSON implements custom JSON unmarshaling for ConsensusLock
+func (cl *ConsensusLock) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*cl = ConsensusLock{}
+		return nil
+	}
+
+	// Use type alias to avoid infinite recursion
+	type Alias ConsensusLock
+	return cometjson.Unmarshal(data, (*Alias)(cl))
+}
+
+// PrevoteQuorum represents a value that received 2f+1 prevotes in a specific round
+type PrevoteQuorum struct {
+	Value []byte `json:"value"` // The block hash that received 2f+1 prevotes
+	Round int64  `json:"round"` // The round where 2f+1 prevotes were received
+}
+
+// IsLocked returns true if there is an active consensus lock
+func (lock *ConsensusLock) IsLocked() bool {
+	return lock.Height >= 0 && lock.Round >= 0 && lock.Value != nil
+}
+
 // SignState stores signing information for high level watermark management.
 type SignState struct {
 	Height                 int64               `json:"height"`
@@ -107,6 +148,13 @@ type SignState struct {
 	Signature              []byte              `json:"signature,omitempty"`
 	SignBytes              cometbytes.HexBytes `json:"signbytes,omitempty"`
 	VoteExtensionSignature []byte              `json:"vote_ext_signature,omitempty"`
+
+	// Consensus lock tracking to prevent amnesia faults
+	ConsensusLock ConsensusLock `json:"consensus_lock,omitempty"`
+
+	// Prevote quorums tracking for Tendermint Algorithm Line 28
+	// Map: height -> (value -> oldest round that received 2f+1 prevotes)
+	PrevoteQuorums map[string]map[string]int64 `json:"prevote_quorums"` // height -> (value -> round)
 
 	filePath string
 
@@ -119,6 +167,11 @@ type SignState struct {
 func (signState *SignState) existingSignatureOrErrorIfRegression(hrst HRSTKey, signBytes []byte) ([]byte, error) {
 	signState.mu.RLock()
 	defer signState.mu.RUnlock()
+
+	// First check for consensus lock violations
+	if err := signState.ValidateConsensusLock(hrst.HRSKey(), signBytes); err != nil {
+		return nil, err
+	}
 
 	sameHRS, err := signState.CheckHRS(hrst)
 	if err != nil {
@@ -157,6 +210,7 @@ type SignStateConsensus struct {
 	Signature              []byte
 	VoteExtensionSignature []byte
 	SignBytes              cometbytes.HexBytes
+	ConsensusLock          ConsensusLock
 }
 
 func (signState SignStateConsensus) HRSKey() HRSKey {
@@ -174,22 +228,27 @@ type ChainSignStateConsensus struct {
 
 func NewSignStateConsensus(height int64, round int64, step int8) SignStateConsensus {
 	return SignStateConsensus{
-		Height: height,
-		Round:  round,
-		Step:   step,
+		Height:        height,
+		Round:         round,
+		Step:          step,
+		ConsensusLock: ConsensusLock{}, // Empty lock initially
 	}
 }
 
 type ConflictingDataError struct {
-	msg string
+	ExistingSignBytes []byte
+	NewSignBytes      []byte
 }
 
-func (e *ConflictingDataError) Error() string { return e.msg }
+func (e *ConflictingDataError) Error() string {
+	return fmt.Sprintf("conflicting data. existing: %s - new: %s",
+		hex.EncodeToString(e.ExistingSignBytes), hex.EncodeToString(e.NewSignBytes))
+}
 
 func newConflictingDataError(existingSignBytes, newSignBytes []byte) *ConflictingDataError {
 	return &ConflictingDataError{
-		msg: fmt.Sprintf("conflicting data. existing: %s - new: %s",
-			hex.EncodeToString(existingSignBytes), hex.EncodeToString(newSignBytes)),
+		ExistingSignBytes: existingSignBytes,
+		NewSignBytes:      newSignBytes,
 	}
 }
 
@@ -232,6 +291,9 @@ func (signState *SignState) blockDoubleSign(ssc SignStateConsensus) (*SignState,
 	signState.SignBytes = ssc.SignBytes
 	signState.VoteExtensionSignature = ssc.VoteExtensionSignature
 
+	// Handle consensus lock updates according to Tendermint rules
+	signState.ConsensusLock = nextConsensusLock(signState.ConsensusLock, ssc.HRSKey(), ssc.SignBytes)
+
 	return signState.lockedCopy(), nil
 }
 
@@ -271,11 +333,13 @@ func (signState *SignState) lockedCopy() *SignState {
 	noncePub := make([]byte, len(signState.NoncePublic))
 	signBz := make([]byte, len(signState.SignBytes))
 	voteExtSig := make([]byte, len(signState.VoteExtensionSignature))
+	lockValue := make([]byte, len(signState.ConsensusLock.Value))
 
 	copy(sig, signState.Signature)
 	copy(noncePub, signState.NoncePublic)
 	copy(signBz, signState.SignBytes)
 	copy(voteExtSig, signState.VoteExtensionSignature)
+	copy(lockValue, signState.ConsensusLock.Value)
 
 	return &SignState{
 		Height:                 signState.Height,
@@ -285,7 +349,12 @@ func (signState *SignState) lockedCopy() *SignState {
 		Signature:              sig,
 		SignBytes:              signBz,
 		VoteExtensionSignature: voteExtSig,
-		filePath:               signState.filePath,
+		ConsensusLock: ConsensusLock{
+			Height: signState.ConsensusLock.Height,
+			Round:  signState.ConsensusLock.Round,
+			Value:  lockValue,
+		},
+		filePath: signState.filePath,
 	}
 }
 
@@ -404,14 +473,20 @@ func (signState *SignState) CheckHRS(hrst HRSTKey) (bool, error) {
 }
 
 type SameHRSError struct {
-	msg string
+	Height int64
+	Round  int64
+	Step   int8
 }
 
-func (e *SameHRSError) Error() string { return e.msg }
+func (e *SameHRSError) Error() string {
+	return fmt.Sprintf("HRS is the same as current: %d:%d:%d", e.Height, e.Round, e.Step)
+}
 
 func newSameHRSError(hrs HRSKey) *SameHRSError {
 	return &SameHRSError{
-		msg: fmt.Sprintf("HRS is the same as current: %d:%d:%d", hrs.Height, hrs.Round, hrs.Step),
+		Height: hrs.Height,
+		Round:  hrs.Round,
+		Step:   hrs.Step,
 	}
 }
 
@@ -441,6 +516,7 @@ func (signState *SignState) FreshCache() *SignState {
 		Signature:              signState.Signature,
 		SignBytes:              signState.SignBytes,
 		VoteExtensionSignature: signState.VoteExtensionSignature,
+		ConsensusLock:          signState.ConsensusLock,
 		cache:                  make(map[HRSKey]SignStateConsensus),
 
 		filePath: signState.filePath,
@@ -459,6 +535,7 @@ func (signState *SignState) FreshCache() *SignState {
 		Signature:              signState.Signature,
 		SignBytes:              signState.SignBytes,
 		VoteExtensionSignature: signState.VoteExtensionSignature,
+		ConsensusLock:          signState.ConsensusLock,
 	}
 
 	return newSignState
@@ -575,6 +652,377 @@ func newDiffBlockIDsError(first, second []byte) *DiffBlockIDsError {
 		first:  first,
 		second: second,
 	}
+}
+
+// ConsensusLockViolationError represents an error when trying to sign a block that violates a consensus lock
+type ConsensusLockViolationError struct {
+	LockedValue    []byte
+	RequestedValue []byte
+	Height         int64
+	Round          int64
+}
+
+func (e *ConsensusLockViolationError) Error() string {
+	return fmt.Sprintf("consensus lock violation: locked on value %x at height %d round %d, "+
+		"cannot sign different value %x", e.LockedValue, e.Height, e.Round, e.RequestedValue)
+}
+
+func newConsensusLockViolationError(
+	lockedValue []byte, requestedValue []byte, height int64, round int64,
+) *ConsensusLockViolationError {
+	return &ConsensusLockViolationError{
+		LockedValue:    lockedValue,
+		RequestedValue: requestedValue,
+		Height:         height,
+		Round:          round,
+	}
+}
+
+// ConsensusLockStepViolationError represents an error when trying to sign a step that violates consensus lock rules
+type ConsensusLockStepViolationError struct {
+	Height int64
+	Round  int64
+	Step   int8
+}
+
+func (e *ConsensusLockStepViolationError) Error() string {
+	return fmt.Sprintf("consensus lock step violation at %d:%d:%d", e.Height, e.Round, e.Step)
+}
+
+// IsConsensusLockViolationError checks if the error is a consensus lock violation
+func IsConsensusLockViolationError(err error) bool {
+	var violationErr *ConsensusLockViolationError
+	return errors.As(err, &violationErr)
+}
+
+type BlockHashExtractionError struct {
+	step int8
+	err  error
+}
+
+func (e *BlockHashExtractionError) Error() string {
+	return fmt.Sprintf("failed to extract block hash from sign bytes for step %d: %v", e.step, e.err)
+}
+
+func newBlockHashExtractionError(step int8, err error) *BlockHashExtractionError {
+	return &BlockHashExtractionError{
+		step: step,
+		err:  err,
+	}
+}
+
+// IsConsensusLockStepViolationError checks if the error is a consensus lock step violation
+func IsConsensusLockStepViolationError(err error) bool {
+	var stepViolationErr *ConsensusLockStepViolationError
+	return errors.As(err, &stepViolationErr)
+}
+
+// ValidateConsensusLock checks if the requested signing operation violates any existing consensus lock
+func (signState *SignState) ValidateConsensusLock(hrs HRSKey, signBytes []byte) error {
+	return signState.ValidateConsensusLockWithConsensusState(hrs, signBytes)
+}
+
+// ValidateConsensusLockWithConsensusState checks if the requested signing operation violates any existing consensus lock
+// Uses sophisticated consensus state validation based on Tendermint consensus rules
+func (signState *SignState) ValidateConsensusLockWithConsensusState(hrs HRSKey, signBytes []byte) error {
+	signState.mu.RLock()
+	defer signState.mu.RUnlock()
+
+	// If no consensus lock exists, allow signing
+	if !signState.ConsensusLock.IsLocked() {
+		return nil
+	}
+
+	// If we're signing for a different height, the lock is no longer relevant
+	if hrs.Height != signState.ConsensusLock.Height {
+		return nil
+	}
+
+	// For PROPOSAL and PREVOTE messages in rounds R' >= locked_round, only allow signing for the locked value V
+	// We use the stored round from the consensus lock for validation
+	if (hrs.Step == stepPropose || hrs.Step == stepPrevote) && hrs.Round >= signState.ConsensusLock.Round {
+		// Extract the block hash from the sign bytes to compare with the locked value
+		blockHash, err := extractBlockHashFromSignBytes(signBytes, hrs.Step)
+		if err != nil {
+			return newBlockHashExtractionError(hrs.Step, err)
+		}
+
+		// Check if we're trying to sign a different value than what we're locked on
+		if !bytes.Equal(blockHash, signState.ConsensusLock.Value) {
+			// For PREVOTE, check if we can unlock based on prevote quorums
+			if hrs.Step == stepPrevote {
+				// Check if we have prevote quorum information for this height
+				heightKey := fmt.Sprintf("%d", hrs.Height)
+				_, exists := signState.PrevoteQuorums[heightKey]
+
+				if exists && signState.CanUnlockForValue(hrs.Height, blockHash, hrs.Round) {
+					// We have consensus justification - allow signing different value
+					return nil
+				}
+
+				// Backwards compatibility: if no prevote quorum information is available,
+				// be conservative and block signing (safer approach)
+				// This ensures old Tendermint versions don't accidentally allow invalid signing
+				if !exists {
+					// No prevote quorum information available - block signing for safety
+					return newConsensusLockViolationError(
+						signState.ConsensusLock.Value,
+						blockHash,
+						signState.ConsensusLock.Height,
+						signState.ConsensusLock.Round,
+					)
+				}
+			}
+
+			// No consensus justification or not PREVOTE - block the signing
+			return newConsensusLockViolationError(
+				signState.ConsensusLock.Value,
+				blockHash,
+				signState.ConsensusLock.Height,
+				signState.ConsensusLock.Round,
+			)
+		}
+	}
+
+	// For PRECOMMIT messages in rounds R' > R, allow signing for any value (this releases the lock)
+	// For same or earlier rounds, allow signing (no additional restrictions)
+	return nil
+}
+
+// AddPrevoteQuorum records that a value received 2f+1 prevotes in a specific round
+func (signState *SignState) AddPrevoteQuorum(height int64, value []byte, round int64) {
+	signState.mu.Lock()
+	defer signState.mu.Unlock()
+
+	if signState.PrevoteQuorums == nil {
+		signState.PrevoteQuorums = make(map[string]map[string]int64)
+	}
+
+	heightKey := fmt.Sprintf("%d", height)
+	valueKey := hex.EncodeToString(value)
+
+	// Initialize height map if it doesn't exist
+	if signState.PrevoteQuorums[heightKey] == nil {
+		signState.PrevoteQuorums[heightKey] = make(map[string]int64)
+	}
+
+	// Keep the oldest round (> 0) for optimal bypass
+	existingRound, exists := signState.PrevoteQuorums[heightKey][valueKey]
+	if !exists {
+		// New value, store the round
+		signState.PrevoteQuorums[heightKey][valueKey] = round
+	} else {
+		// Keep the oldest round that is greater than 0 for optimal bypass
+		if existingRound > 0 && (round == 0 || round > existingRound) {
+			// Keep existing (older) round
+			return
+		} else if round > 0 && (existingRound == 0 || existingRound > round) {
+			// Update to older round
+			signState.PrevoteQuorums[heightKey][valueKey] = round
+		}
+	}
+}
+
+// CanUnlockForValue checks if we can unlock for a specific value based on Tendermint consensus rules
+func (signState *SignState) CanUnlockForValue(height int64, value []byte, currentRound int64) bool {
+	signState.mu.RLock()
+	defer signState.mu.RUnlock()
+
+	heightKey := fmt.Sprintf("%d", height)
+	valueKey := hex.EncodeToString(value)
+
+	heightMap, exists := signState.PrevoteQuorums[heightKey]
+	if !exists {
+		return false
+	}
+
+	// Check if we have a prevote quorum for this value from a previous round
+	quorumRound, exists := heightMap[valueKey]
+	return exists && quorumRound < currentRound
+}
+
+// cleanupOldPrevoteQuorums removes prevote quorums from heights older than the current height
+func (signState *SignState) cleanupOldPrevoteQuorums(currentHeight int64) {
+	signState.mu.Lock()
+	defer signState.mu.Unlock()
+
+	if signState.PrevoteQuorums == nil {
+		return
+	}
+
+	// Remove prevote quorums from heights older than current height
+	// Keep only the current height and recent heights (within blocksToCache)
+	for heightKey := range signState.PrevoteQuorums {
+		var height int64
+		_, err := fmt.Sscanf(heightKey, "%d", &height)
+		if err != nil || height < currentHeight-blocksToCache {
+			delete(signState.PrevoteQuorums, heightKey)
+		}
+	}
+}
+
+// ValidateConsensusLockWithForceUnlock checks if the requested signing operation violates any existing consensus lock
+// Uses sophisticated consensus state validation instead of simple forceUnlock boolean
+func (signState *SignState) ValidateConsensusLockWithForceUnlock(hrs HRSKey, signBytes []byte, forceUnlock bool) error {
+	signState.mu.RLock()
+	defer signState.mu.RUnlock()
+
+	// If no consensus lock exists, allow signing
+	if !signState.ConsensusLock.IsLocked() {
+		return nil
+	}
+
+	// If we're signing for a different height, the lock is no longer relevant
+	if hrs.Height != signState.ConsensusLock.Height {
+		return nil
+	}
+
+	// For PROPOSAL and PREVOTE messages in rounds R' >= locked_round, only allow signing for the locked value V
+	// We use the stored round from the consensus lock for validation
+	if (hrs.Step == stepPropose || hrs.Step == stepPrevote) && hrs.Round >= signState.ConsensusLock.Round {
+		// Extract the block hash from the sign bytes to compare with the locked value
+		blockHash, err := extractBlockHashFromSignBytes(signBytes, hrs.Step)
+		if err != nil {
+			return newBlockHashExtractionError(hrs.Step, err)
+		}
+
+		// Check if we're trying to sign a different value than what we're locked on
+		if !bytes.Equal(blockHash, signState.ConsensusLock.Value) {
+			// For PREVOTE, check if we can unlock based on prevote quorums
+			if hrs.Step == stepPrevote {
+				// Check if we have prevote quorum information for this height
+				heightKey := fmt.Sprintf("%d", hrs.Height)
+				_, exists := signState.PrevoteQuorums[heightKey]
+
+				if exists && signState.CanUnlockForValue(hrs.Height, blockHash, hrs.Round) {
+					// We have consensus justification - allow signing different value
+					return nil
+				}
+
+				// Backwards compatibility: if no prevote quorum information is available,
+				// be conservative and block signing (safer approach)
+				// This ensures old Tendermint versions don't accidentally allow invalid signing
+				if !exists {
+					// No prevote quorum information available - block signing for safety
+					return newConsensusLockViolationError(
+						signState.ConsensusLock.Value,
+						blockHash,
+						signState.ConsensusLock.Height,
+						signState.ConsensusLock.Round,
+					)
+				}
+			}
+
+			// No consensus justification or not PREVOTE - block the signing
+			return newConsensusLockViolationError(
+				signState.ConsensusLock.Value,
+				blockHash,
+				signState.ConsensusLock.Height,
+				signState.ConsensusLock.Round,
+			)
+		}
+	}
+
+	// For PRECOMMIT messages in rounds R' > R, allow signing for any value (this releases the lock)
+	// For same or earlier rounds, allow signing (no additional restrictions)
+	return nil
+}
+
+// ClearConsensusLock clears the consensus lock when appropriate
+func (signState *SignState) ClearConsensusLock(hrs HRSKey) {
+	signState.mu.Lock()
+	defer signState.mu.Unlock()
+
+	// Only clear lock if we're moving to a different height
+	// Locks persist for all future rounds within the same height according to Tendermint rules
+	if hrs.Height != signState.ConsensusLock.Height {
+		signState.ConsensusLock = ConsensusLock{}
+		return
+	}
+
+	// For same height, locks persist for all rounds (no clearing)
+}
+
+// extractBlockHashFromSignBytes extracts the block hash from Tendermint sign bytes
+func extractBlockHashFromSignBytes(signBytes []byte, step int8) ([]byte, error) {
+	if len(signBytes) == 0 {
+		return nil, fmt.Errorf("empty sign bytes")
+	}
+
+	switch step {
+	case stepPropose:
+		// For PROPOSAL, extract block hash from CanonicalProposal
+		var proposal cometproto.CanonicalProposal
+		if err := protoio.UnmarshalDelimited(signBytes, &proposal); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal proposal: %w", err)
+		}
+		blockID := proposal.GetBlockID()
+		if blockID == nil {
+			return nil, fmt.Errorf("proposal has no block ID")
+		}
+		return blockID.GetHash(), nil
+
+	case stepPrevote, stepPrecommit:
+		// For PREVOTE/PRECOMMIT, extract block hash from CanonicalVote
+		var vote cometproto.CanonicalVote
+		if err := protoio.UnmarshalDelimited(signBytes, &vote); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal vote: %w", err)
+		}
+		blockID := vote.GetBlockID()
+		if blockID == nil {
+			return nil, fmt.Errorf("vote has no block ID")
+		}
+		return blockID.GetHash(), nil
+
+	default:
+		return nil, fmt.Errorf("unknown step: %d", step)
+	}
+}
+
+// nextConsensusLock updates the consensus lock based on Tendermint rules
+// This is a helper function that can be used by both SignState and other components
+func nextConsensusLock(existingLock ConsensusLock, hrs HRSKey, signBytes []byte) ConsensusLock {
+	// Only update lock for PRECOMMIT steps (step 3)
+	if hrs.Step != stepPrecommit {
+		// For non-PRECOMMIT steps, only clear lock if moving to different height
+		// Locks persist for all future rounds within the same height
+		if hrs.Height != existingLock.Height {
+			return ConsensusLock{}
+		}
+		return existingLock
+	}
+
+	// Extract the block hash from the sign bytes
+	blockHash, err := extractBlockHashFromSignBytes(signBytes, hrs.Step)
+	if err != nil {
+		// If we can't extract the block hash, return existing lock unchanged
+		return existingLock
+	}
+
+	// Rule 1.2: If PRECOMMIT for V' is signed in round R' > R where V' != V,
+	// then lock on V' instead for all rounds R'' > R'
+	if hrs.Round > existingLock.Round &&
+		existingLock.IsLocked() &&
+		!bytes.Equal(blockHash, existingLock.Value) {
+		// Release old lock and set new lock on V'
+		// Round is where we locked on this value (lockedRound)
+		return ConsensusLock{
+			Height: hrs.Height,
+			Round:  hrs.Round, // Round where we locked on this value
+			Value:  blockHash,
+		}
+	}
+	if !existingLock.IsLocked() {
+		// First lock for this height
+		// Round is where we locked on this value (lockedRound)
+		return ConsensusLock{
+			Height: hrs.Height,
+			Round:  hrs.Round, // Round where we locked on this value
+			Value:  blockHash,
+		}
+	}
+	// If PRECOMMIT for same value V in higher round, keep existing lock (no change needed)
+	return existingLock
 }
 
 func checkVoteOnlyDifferByTimestamp(lastSignBytes, newSignBytes []byte) error {
